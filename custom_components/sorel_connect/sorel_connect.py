@@ -379,7 +379,7 @@ class SorelConnectClient:
 		self._entities_states[entity.id] = entity_value
 
 	def _get_host(self) -> str:
-		return "{}.sorel-connect.net".format(self._config[CONF_ID])
+		return "web.sorel-connect.net/d/{}".format(self._config[CONF_ID])
 
 	def _get_login_url(self) -> str:
 		return "https://{}/nabto/hosted_plugin/login/execute?email={}&password={}".format(
