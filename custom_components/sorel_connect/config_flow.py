@@ -34,6 +34,7 @@ class SorelConnectConfigFlow(ConfigFlow, domain=DOMAIN):
 
 				client = SorelConnectClient(self.hass, user_input)
 				await client.login()
+				await client.check_device()
 
 				return self.async_create_entry(title=NAME, data=user_input)
 

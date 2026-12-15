@@ -20,9 +20,7 @@ from homeassistant.helpers.update_coordinator import (
 	CoordinatorEntity,
 	DataUpdateCoordinator,
 )
-from json import loads as json_load
 from http import HTTPStatus
-from http.cookies import SimpleCookie
 import re
 from typing import Any, Dict, Final
 from .const import (
@@ -39,6 +37,12 @@ from .errors import (
 
 STORAGE_VERSION: Final = 1
 STORAGE_SENSORS_KEY: Final = "sensors"
+
+BASE_URL: Final = "https://web.sorel-connect.net"
+SESSION_COOKIE: Final = "bridge_token"
+DEVICE_ERROR_NOT_SUPPORTED: Final = "NP_E_SYSTEM_ERROR"
+# The server rejects data requests without this header with 403
+REQUEST_HEADERS: Final = {"X-Requested-With": "XMLHttpRequest"}
 
 
 class SorelConnectEntityType(StrEnum):
@@ -90,7 +94,7 @@ class SorelConnectClient:
 		self._config: Dict[str, Any] = config
 
 		self._session: aiohttp.ClientSession = aiohttp_client.async_get_clientsession(self._hass)
-		self._cookies: SimpleCookie | None = None
+		self._token: str | None = None
 
 		self._store: storage.Store = storage.Store(self._hass, STORAGE_VERSION, DOMAIN)
 		self._stored_data: dict | None = None
@@ -100,17 +104,34 @@ class SorelConnectClient:
 		self._entities_states: Dict[str, StateType] = {}
 
 	async def login(self) -> None:
-		if self._cookies is not None:
+		if self._token is not None:
 			return
 
-		response = await self._request(self._get_login_url())
-		data = await response.text()
-		json = json_load(data.strip('()'))
+		try:
+			response = await self._session.post(
+				self._get_login_url(),
+				json={
+					"email": self._config[CONF_EMAIL],
+					"password": self._config[CONF_PASSWORD],
+				},
+			)
+		except aiohttp.ClientError as ex:
+			raise ServiceUnavailable from ex
 
-		if "session_key" not in json:
+		if response.status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
 			raise InvalidCredentials
 
-		self._cookies = response.cookies
+		if response.status != HTTPStatus.OK:
+			raise ServiceUnavailable
+
+		cookie = response.cookies.get(SESSION_COOKIE)
+		if cookie is None or not cookie.value:
+			raise InvalidCredentials
+
+		self._token = cookie.value
+
+	async def check_device(self) -> None:
+		await self._logged_request(self._get_sensor_url(1))
 
 	async def initialize(self) -> None:
 		await self._load_stored_data()
@@ -333,7 +354,10 @@ class SorelConnectClient:
 		return value
 
 	@staticmethod
-	async def _get_value_from_response(response: aiohttp.ClientResponse) -> str | None:
+	async def _get_value_from_response(response: aiohttp.ClientResponse | None) -> str | None:
+		if response is None:
+			return None
+
 		# The URL returns "text/html" so ignore content_type check
 		data = await response.json(content_type=None)
 
@@ -379,50 +403,71 @@ class SorelConnectClient:
 		self._entities_states[entity.id] = entity_value
 
 	def _get_host(self) -> str:
-		return "web.sorel-connect.net/d/{}".format(self._config[CONF_ID])
+		return "{}/d/{}".format(BASE_URL, self._config[CONF_ID])
 
-	def _get_login_url(self) -> str:
-		return "https://{}/nabto/hosted_plugin/login/execute?email={}&password={}".format(
-			self._get_host(),
-			self._config[CONF_EMAIL],
-			self._config[CONF_PASSWORD],
-		)
+	@staticmethod
+	def _get_login_url() -> str:
+		return "{}/api/login".format(BASE_URL)
 
 	def _get_sensor_url(self, sensor_id: int) -> str:
-		return "https://{}/sensors.json?id={}".format(
+		return "{}/sensors.json?id={}".format(
 			self._get_host(),
 			sensor_id,
 		)
 
 	def _get_power_sensor_url(self, power_sensor_id: int) -> str:
-		return "https://{}/heat.json?id={}".format(
+		return "{}/heat.json?id={}".format(
 			self._get_host(),
 			power_sensor_id,
 		)
 
 	def _get_relay_url(self, relay_id: int) -> str:
-		return "https://{}/relays.json?id={}".format(
+		return "{}/relays.json?id={}".format(
 			self._get_host(),
 			relay_id,
 		)
 
-	async def _logged_request(self, url: str) -> aiohttp.ClientResponse:
-		response = await self._request(url, self._cookies)
+	async def _logged_request(self, url: str) -> aiohttp.ClientResponse | None:
+		await self.login()
 
-		text = await response.text()
-		if text.strip()[0:1] == "<":
-			self._cookies = None
+		response = await self._request(url)
+
+		if response.status == HTTPStatus.UNAUTHORIZED:
+			self._token = None
 			await self.login()
+			response = await self._request(url)
 
-		return await self._request(url, self._cookies)
+		if response.status == HTTPStatus.BAD_GATEWAY:
+			error = await self._get_error_from_response(response)
+			if error.get("detail") == DEVICE_ERROR_NOT_SUPPORTED:
+				# The device does not support the requested value (e.g. sensor ID out of range)
+				return None
 
-	async def _request(self, url: str, cookies: SimpleCookie | None = None) -> aiohttp.ClientResponse:
-		response = await self._session.get(url, verify_ssl=False, cookies=cookies)
+			LOGGER.debug("Device error for {}: {}".format(url, error))
+			raise ServiceUnavailable
 
 		if response.status != HTTPStatus.OK:
 			raise ServiceUnavailable
 
 		return response
+
+	@staticmethod
+	async def _get_error_from_response(response: aiohttp.ClientResponse) -> Dict[str, Any]:
+		try:
+			data = await response.json(content_type=None)
+		except ValueError:
+			return {}
+
+		if not isinstance(data, dict) or not isinstance(data.get("error"), dict):
+			return {}
+
+		return data["error"]
+
+	async def _request(self, url: str) -> aiohttp.ClientResponse:
+		try:
+			return await self._session.get(url, headers=REQUEST_HEADERS, cookies={SESSION_COOKIE: self._token})
+		except aiohttp.ClientError as ex:
+			raise ServiceUnavailable from ex
 
 	@staticmethod
 	def _get_entity_sensor_id(sensor_id: int) -> str:
